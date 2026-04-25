@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+
+# Environments and IDE
+.venv/
+venv/
+.idea/
+.vscode/
+
+# Local runtime caches
+.mne_local/
+
+# Dataset artifacts
+data/
+*.pt
+*.npy
+*.npz
+*.fif
+*.edf
+
+# Large experiment outputs
+experiments/tdbrain_runs/
+experiments/diagnostics/
+
+# Temporary archives
+*.zip
+
+# OS noise
+Thumbs.db
+.DS_Store
