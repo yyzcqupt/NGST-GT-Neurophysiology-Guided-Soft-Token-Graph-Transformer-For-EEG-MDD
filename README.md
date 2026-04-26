@@ -1,105 +1,339 @@
-# NGST-GT: Neurophysiology-Guided Soft Token Graph Transformer
-# 神经生理引导的软Token图Transformer —— EEG抑郁症识别
+# NGST-GT: Neurophysiology-Guided Soft Token Graph Transformer for EEG MDD Recognition
 
-## 项目结构
+This repository contains the experimental code for an EEG-based Major Depressive Disorder (MDD) recognition project. The main model is a band-specific, prior-guided soft token graph Transformer designed to combine electrode-level EEG features, multi-band functional connectivity, anatomical priors, and learnable soft functional modules.
+
+The current codebase has been validated primarily on the labeled TDBRAIN subset. The project is structured so that MODMA, PREDCT, and additional comparison baselines can be added under the same subject-level evaluation protocol.
+
+## Core Idea
+
+Each EEG segment is represented as:
+
+- node features `X` from per-channel spectral and entropy features
+- multi-band functional connectivity `W_bands`
+- optional electrode coordinates `coords`
+- an anatomical prior matrix `M_anat`
+
+The model first generates soft token assignments from electrodes to learnable functional modules, then projects multi-band functional connectivity into token space and uses it as a prior bias in a band-specific Transformer.
+
+The final task is subject-level MDD recognition, not segment-level classification.
+
+## Model Pipeline
+
+For one EEG segment:
+
+```text
+X:       [N, d]
+W_bands: [B, N, N]
+coords:  [N, 3]
+M_anat:  [N, K]
 ```
-ngst_gt_project/
-├── README.md              # 本说明文件
-├── configs.py             # 三个数据集的配置（超参数、路径等）
-├── brain_regions.py       # 脑区先验定义（三个数据集各一套）
-├── preprocess.py          # 预处理脚本（从原始EEG到模型输入）
-├── dataset.py             # PyTorch Dataset 类
-├── model.py               # NGST-GT 完整模型
-├── losses.py              # 所有损失函数
-├── metrics.py             # 所有评估指标
-├── train.py               # 训练与评估逻辑
-├── main.py                # 主入口（一键运行）
-└── data/                  # 预处理后的数据存放目录（需自行创建）
-    ├── MODMA/
-    │   └── processed/     # 存放 .pt 文件
-    ├── PREDCT/
-    │   └── processed/
-    └── TDBRAIN/
-        └── processed/
+
+The implemented pipeline is:
+
+1. Learnable band fusion:
+   `W_fused = sum_b softmax(u)_b * W_bands[b]`
+2. Node feature encoding:
+   `H = NodeEncoder(X)`
+3. Optional electrode position encoding:
+   `H = H + PE(coords)`
+4. GNN-based soft assignment with anatomical bias:
+   `S = softmax(L_assign + M_anat)`
+5. Soft token generation:
+   `Z = D_S^{-1} S^T H`
+6. Multi-band connectivity projection:
+   `A_prior[b] = S^T W_bands[b] S`
+7. Band-specific prior-guided Transformer:
+   attention heads are biased by band-specific token-level connectivity priors
+8. Mean readout and binary classifier:
+   output logits for `HC` vs `MDD`
+
+## Repository Layout
+
+```text
+.
+├── configs.py                         # Dataset and experiment configurations
+├── brain_regions.py                   # Channel/token priors and M_anat construction
+├── prepare_tdbrain_dataset.py          # TDBRAIN raw/preprocessed EEG to .pt pipeline
+├── preprocess.py                       # Shared preprocessing utilities
+├── dataset.py                          # PyTorch Dataset and augmentation hooks
+├── model.py                            # NGST-GT model
+├── losses.py                           # Classification and graph regularization losses
+├── metrics.py                          # Segment and subject-level metrics
+├── train.py                            # Training, split, threshold, and oracle logic
+├── main.py                             # Main entry point
+├── experiments/
+│   ├── run_tdbrain_experiment.py        # Override-based TDBRAIN experiment runner
+│   ├── reporting.py                     # CSV/plot/report generation
+│   └── analyze_subject_loss_thresholds.py
+├── exports/tdbrain_priors/              # Exported TDBRAIN coords, P, and M_anat tables
+└── backups/20260424_tdbrain_k6_preserve # Preserved K=6 experiment archive
 ```
 
-## 数据准备流程
+Large datasets and full run artifacts are intentionally excluded from git.
 
-### Step 1: 预处理原始EEG（用preprocess.py或自行处理）
+## Data Format
 
-预处理后，每个数据集需要生成一个 `.pt` 文件（PyTorch格式），包含以下内容：
+Each dataset should be converted to one `.pt` file with this schema:
 
 ```python
 {
-    "X":          torch.FloatTensor,  # 形状 (总段数, N, d)       节点特征
-    "W_bands":    torch.FloatTensor,  # 形状 (总段数, B, N, N)    多频段功能连接
-    "y":          torch.LongTensor,   # 形状 (总段数,)            标签 0=NC, 1=MDD
-    "subject_ids": torch.LongTensor,  # 形状 (总段数,)            被试编号(0,1,2,...)
-    "n_channels": int,                # 通道数 N
-    "channel_names": list,            # 通道名列表 ['Fp1','Fp2',...]
+    "X": torch.FloatTensor,          # [n_segments, N, d]
+    "W_bands": torch.FloatTensor,    # [n_segments, B, N, N]
+    "y": torch.LongTensor,           # [n_segments], 0=HC/NC, 1=MDD
+    "subject_ids": torch.LongTensor, # [n_segments]
+    "n_channels": int,
+    "channel_names": list[str],
+    "coords": torch.FloatTensor,     # optional, [N, 3]
 }
 ```
 
-### 各字段说明
+Important:
 
-- **X**: 每个4秒段、每个电极的特征向量
-  - 5频段模式 (d=15): [PSD_δ, PSD_θ, PSD_α, PSD_β, PSD_γ, DE_δ, DE_θ, DE_α, DE_β, DE_γ, SE_δ, SE_θ, SE_α, SE_β, SE_γ]
-  - 4频段组模式 (d=12): [PSD_slow, PSD_α, PSD_β, PSD_γ, DE_slow, DE_α, DE_β, DE_γ, SE_slow, SE_α, SE_β, SE_γ]
+- `subject_ids` are mandatory for subject-level splitting and evaluation.
+- All segments from the same subject must remain in the same split.
+- `channel_names` must match the order of `X` and `W_bands`.
+- `W_bands` should be symmetric with zero diagonal.
 
-- **W_bands**: 每个4秒段、每个频段的 wPLI 功能连接矩阵
-  - 5频段模式 (B=5): [W_δ, W_θ, W_α, W_β, W_γ]
-  - 4频段组模式 (B=4): [W_slow, W_α, W_β, W_γ]
-  - 每个矩阵对称、对角线为0、取值[0,1]
+## TDBRAIN Preparation
 
-- **y**: 0=正常对照(NC), 1=抑郁症(MDD)
+The current TDBRAIN `.pt` file was generated from the labeled 171-subject subset:
 
-- **subject_ids**: 每个段属于哪个被试（整数编号从0开始），用于被试级交叉验证
+- `171` subjects
+- `5756` four-second EEG segments
+- `X`: `[5756, 26, 15]`
+- `W_bands`: `[5756, 5, 26, 26]`
+- `coords`: `[26, 3]`
 
-### Step 2: 将 .pt 文件放到对应目录
+The five frequency bands are:
 
-例如：`data/MODMA/processed/modma_5band.pt`
+| Band | Range |
+|---|---:|
+| delta | 1-4 Hz |
+| theta | 4-8 Hz |
+| alpha | 8-12 Hz |
+| beta | 12-30 Hz |
+| gamma | 30-45 Hz |
 
-### Step 3: 修改 configs.py 中的路径
+The feature order in `X` is:
 
-修改 `data_path` 指向你的 .pt 文件。
+```text
+PSD_delta ... PSD_gamma,
+DE_delta ... DE_gamma,
+SE_delta ... SE_gamma
+```
 
-### Step 4: 运行
+Feature definitions:
 
-```bash
-# 训练 MODMA（LOSO）
-python main.py --dataset MODMA
+- `PSD`: band-integrated Welch power spectral density
+- `DE`: differential entropy from the variance of band-passed time-domain signals
+- `SE`: histogram Shannon entropy of band-passed amplitudes using `log2`
 
-# 训练 PRED+CT（5折）
-python main.py --dataset PREDCT
+Functional connectivity:
 
-# 训练 TDBRAIN（5折）
+- `wPLI` is computed per segment and per band.
+- The implementation uses band-pass filtering and Hilbert analytic signals.
+
+## Priors
+
+TDBRAIN currently uses `K=6` tokens:
+
+1. Left-Frontal
+2. Right-Frontal
+3. Central
+4. Temporal
+5. Parietal
+6. Occipital
+
+The static anatomical matrix is:
+
+```text
+M_anat = -lambda_m * (1 - P)
+```
+
+where `P` is a channel-token plausibility matrix. For TDBRAIN, `coords`, `P`, and `M_anat` have been exported to:
+
+```text
+exports/tdbrain_priors/
+```
+
+## Training Protocol
+
+The code supports both cross-validation and holdout experiments. The current preserved TDBRAIN experiments use a subject-level holdout:
+
+- train: 95 subjects
+- validation: 24 subjects
+- test: 52 subjects
+- split seed: 42
+- test size: 0.3
+- validation ratio within train+val: 0.2
+
+Subject-level prediction is computed by averaging segment probabilities:
+
+```text
+p_subject = mean_j p_segment_j
+```
+
+Then the subject-level probability is converted to `HC` or `MDD` by a threshold strategy.
+
+## Two-Stage Training
+
+The model supports a two-stage prior schedule:
+
+- Stage 1: prior-guided attention is disabled.
+- Stage 2: prior-guided attention is enabled and linearly warmed up.
+
+Relevant config fields:
+
+```python
+stage1_epochs
+gamma_warmup
+force_no_prior
+```
+
+In Stage 2:
+
+```text
+prior_scale = min(1, (epoch - stage1_epochs) / gamma_warmup)
+```
+
+## Losses
+
+The total loss is:
+
+```text
+L = L_cls
+  + lambda_cut * L_cut
+  + lambda_entropy * L_entropy
+  + lambda_balance * L_balance
+  + lambda_orth * L_orth
+  + lambda_anat * L_anat
+```
+
+Two classification loss modes are implemented:
+
+- `subject_balanced_segment`: stable mainline; segment-level CE weighted so each subject contributes equally
+- `subject_aggregated`: experimental; aggregates segment probabilities by subject before applying subject-level BCE
+
+Current experiments show that `subject_balanced_segment` is more stable on TDBRAIN.
+
+## Threshold Strategies
+
+The training code supports:
+
+- `max_bac`: choose the validation threshold that maximizes subject-level BAC
+- `stable_bac`: choose from a near-optimal BAC plateau and prefer balanced sensitivity/specificity
+- `fixed`: use `threshold_fixed_value`, commonly `0.5`
+
+Oracle modes are also supported for upper-bound analysis, but oracle results should not be reported as unbiased final results because the test set participates in checkpoint and/or threshold selection.
+
+## Current TDBRAIN Findings
+
+The most stable route so far is:
+
+```text
+K = 6
+d_h = 40
+classification_loss_mode = subject_balanced_segment
+normal prior enabled
+no augmentation
+lr = 5e-6
+batch_size = 32
+dropout = 0.3
+weight_decay = 0.02
+lambda_cut = 0.3
+lambda_balance = 0.03
+lambda_orth = 0.03
+stage1_epochs = 1
+gamma_warmup = 3
+```
+
+Representative stable validation-selected run:
+
+```text
+20260425_015244_k6-prior-fixed05-segloss-lr5e6-160-testtracked
+Subject BAC   = 0.7199
+Subject AUROC = 0.6880
+Subject F1    = 0.8571
+```
+
+Representative oracle upper-bound run:
+
+```text
+20260424_202247_k6-prior-single-fulloracle-lr5e6-160
+Subject BAC   = 0.7331
+Subject AUROC = 0.6974
+```
+
+The preserved experiment matrix is available at:
+
+```text
+backups/20260424_tdbrain_k6_preserve/experiment_matrix.md
+```
+
+## Running
+
+Default environment used during development:
+
+```powershell
+D:\Programe\Miniconda\envs\XAIguiFormer\python.exe
+```
+
+Run the standard entry point:
+
+```powershell
 python main.py --dataset TDBRAIN
 ```
 
-## 频段定义
+Run the preserved TDBRAIN experiment commands:
 
-### 5频段模式（默认）
-| 编号 | 名称 | 频率范围 |
-|------|------|----------|
-| 0 | δ (delta) | 1-4 Hz |
-| 1 | θ (theta) | 4-8 Hz |
-| 2 | α (alpha) | 8-13 Hz |
-| 3 | β (beta) | 13-30 Hz |
-| 4 | γ (gamma) | 30-45 Hz |
-
-### 4频段组模式（备选）
-| 编号 | 名称 | 频率范围 | 说明 |
-|------|------|----------|------|
-| 0 | Slow (δ+θ) | 1-8 Hz | 合并delta和theta |
-| 1 | α (alpha) | 8-13 Hz | |
-| 2 | β (beta) | 13-30 Hz | |
-| 3 | γ (gamma) | 30-45 Hz | |
-
-## 依赖库
+```powershell
+powershell -ExecutionPolicy Bypass -File .\backups\20260424_tdbrain_k6_preserve\reproduce_commands.ps1
 ```
-torch >= 1.12
+
+Run a single override-based TDBRAIN experiment:
+
+```powershell
+python experiments\run_tdbrain_experiment.py --device cuda --note example `
+  --set cv_method='Holdout' `
+  --set K=6 `
+  --set d_h=40 `
+  --set lr=0.000005 `
+  --set classification_loss_mode='subject_balanced_segment'
+```
+
+## Dependencies
+
+Core dependencies:
+
+```text
+torch
 numpy
 scipy
 scikit-learn
-mne (仅预处理需要)
+mne
+matplotlib
+pandas
 ```
+
+The exact local environment used during development is the `XAIguiFormer` Conda environment.
+
+## Notes for Future Work
+
+Planned next steps:
+
+- prepare MODMA into the same `.pt` format
+- prepare PREDCT into the same `.pt` format
+- add comparison baselines under the same subject-level protocol
+- improve the experimental `subject_aggregated` loss
+- freeze hyperparameters and use a fresh holdout or nested CV for formal paper reporting
+
+## Data and Artifact Policy
+
+The repository intentionally excludes:
+
+- raw EEG data
+- processed `.pt` datasets
+- full experiment plot directories
+- large diagnostic artifacts
+
+This keeps the GitHub repository code-focused and avoids accidentally publishing datasets or large generated files.
