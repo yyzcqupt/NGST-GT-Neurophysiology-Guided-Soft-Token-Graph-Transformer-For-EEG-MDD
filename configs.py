@@ -49,6 +49,7 @@ class BaseConfig:
     holdout_test_size = 0.3
     holdout_val_ratio = 0.1
     holdout_random_state = 42
+    kfold_val_ratio = 0.1
     oracle_checkpoint_split = "none"
     oracle_threshold_split = "validation"
     track_test_per_epoch = False

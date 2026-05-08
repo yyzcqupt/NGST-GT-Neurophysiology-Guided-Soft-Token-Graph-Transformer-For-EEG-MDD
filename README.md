@@ -264,6 +264,52 @@ Subject BAC   = 0.7331
 Subject AUROC = 0.6974
 ```
 
+## Seed-42 Baseline Comparison
+
+The repository now includes a seed-42, subject-level 7:3 holdout baseline comparison for the current TDBRAIN split. This run is intended to answer a practical question: under the same favorable split used by the preserved NGST-GT result, does NGST-GT outperform common EEG decoding baselines?
+
+Comparison script:
+
+```text
+run_tdbrain_seed42_baseline_compare.py
+```
+
+Output directory:
+
+```text
+experiments/tdbrain_baselines/20260508_120754_seed42_holdout73_compare/
+```
+
+Compared methods:
+
+- `NGST-GT`: preserved project reference from `20260425_015244_k6-prior-fixed05-segloss-lr5e6-160-testtracked`
+- `RBF-SVM`: sklearn RBF-SVM using PSD/DE/SE features
+- `MLP`: custom PyTorch MLP using PSD/DE/SE features
+- `EEGNet`: Braindecode implementation using preprocessed raw EEG segments
+- `EEGConformer`: Braindecode implementation using preprocessed raw EEG segments
+- `LGGNet`: custom lightweight LGGNet-like DE baseline
+- `DGCNN`: custom dense GCN using DE features and train-mean wPLI adjacency
+
+Main test subject-level BAC leaderboard:
+
+| Rank | Algorithm | Implementation | Subject BAC |
+|---:|---|---|---:|
+| 1 | NGST-GT | project | 0.7199 |
+| 2 | EEGConformer | braindecode | 0.7068 |
+| 3 | LGGNet | custom_lggnet_like | 0.6617 |
+| 4 | RBF-SVM | sklearn | 0.6128 |
+| 5 | DGCNN | custom_dense_gcn | 0.5827 |
+| 6 | EEGNet | braindecode | 0.5602 |
+| 7 | MLP | custom_pytorch | 0.5282 |
+
+The full comparison table is stored in:
+
+```text
+experiments/tdbrain_baselines/20260508_120754_seed42_holdout73_compare/comparison_summary.md
+```
+
+Interpretation: on this favorable seed-42 split, NGST-GT ranks first by subject BAC. EEGConformer is the closest competitor and has higher AUROC/AUPRC, so the result should be described as "NGST-GT is best by BAC on this split", not as a universal win on every metric.
+
 The preserved experiment matrix is available at:
 
 ```text
@@ -301,6 +347,12 @@ python experiments\run_tdbrain_experiment.py --device cuda --note example `
   --set classification_loss_mode='subject_balanced_segment'
 ```
 
+Run the seed-42 baseline comparison:
+
+```powershell
+D:\Programe\Miniconda\envs\XAIguiFormer\python.exe run_tdbrain_seed42_baseline_compare.py
+```
+
 ## Dependencies
 
 Core dependencies:
@@ -315,6 +367,15 @@ matplotlib
 pandas
 ```
 
+Additional optional dependencies for baseline comparisons:
+
+```text
+braindecode
+PyMuPDF
+```
+
+`TorchEEG` was attempted for LGGNet/DGCNN, but it failed in the Windows development environment because its `spectrum` dependency requires MSVC build tools. The repository therefore includes lightweight custom fallback implementations for LGGNet and DGCNN.
+
 The exact local environment used during development is the `XAIguiFormer` Conda environment.
 
 ## Notes for Future Work
@@ -323,7 +384,7 @@ Planned next steps:
 
 - prepare MODMA into the same `.pt` format
 - prepare PREDCT into the same `.pt` format
-- add comparison baselines under the same subject-level protocol
+- extend comparison baselines to multi-seed or cross-validation protocols
 - improve the experimental `subject_aggregated` loss
 - freeze hyperparameters and use a fresh holdout or nested CV for formal paper reporting
 

@@ -1119,7 +1119,8 @@ def run_kfold(data_dict, cfg):
         train_subjects_all = unique_subjects[train_subj_idx]
         test_subjects = unique_subjects[test_subj_idx]
 
-        n_val = max(1, int(len(train_subjects_all) * 0.1))
+        kfold_val_ratio = float(getattr(cfg, "kfold_val_ratio", 0.1))
+        n_val = max(1, int(round(len(train_subjects_all) * kfold_val_ratio)))
         train_subjects, val_subjects = split_train_val_subjects(
             train_subjects_all, subject_label_map, n_val, random_state=fold_idx
         )
@@ -1128,10 +1129,20 @@ def run_kfold(data_dict, cfg):
         val_indices = np.where(np.isin(subj_ids_np, val_subjects))[0]
         test_indices = np.where(np.isin(subj_ids_np, test_subjects))[0]
 
+        train_counts = summarize_subject_group(train_subjects, subject_label_map)
+        val_counts = summarize_subject_group(val_subjects, subject_label_map)
+        test_counts = summarize_subject_group(test_subjects, subject_label_map)
+
         print(
             f"    train: {len(train_subjects)} subjects / {len(train_indices)} segments  "
             f"val: {len(val_subjects)} subjects / {len(val_indices)} segments  "
             f"test: {len(test_subjects)} subjects / {len(test_indices)} segments"
+        )
+        print(
+            "    class balance: "
+            f"train={train_counts['HC']} HC / {train_counts['MDD']} MDD  "
+            f"val={val_counts['HC']} HC / {val_counts['MDD']} MDD  "
+            f"test={test_counts['HC']} HC / {test_counts['MDD']} MDD"
         )
 
         train_ds, val_ds, test_ds = make_datasets(
@@ -1151,9 +1162,23 @@ def run_kfold(data_dict, cfg):
         test_loader = make_loader(test_ds, cfg, shuffle=False, seed=fold_idx)
 
         model = build_model(cfg, M_anat, coords=coords)
+        need_oracle_epoch_eval = (
+            bool(getattr(cfg, "track_test_per_epoch", False))
+            or normalize_selection_split_name(cfg.oracle_checkpoint_split) == "oracle"
+            or normalize_selection_split_name(cfg.snapshot_selection_split) == "oracle"
+        )
 
-        best_state, history, best_threshold, _ = train_one_fold(
-            model, train_loader, train_eval_loader, val_loader, cfg, P_tensor, device
+        best_state, history, best_threshold, checkpoint_history = train_one_fold(
+            model,
+            train_loader,
+            train_eval_loader,
+            val_loader,
+            cfg,
+            P_tensor,
+            device,
+            oracle_loader=test_loader if need_oracle_epoch_eval else None,
+            oracle_checkpoint_split=cfg.oracle_checkpoint_split,
+            oracle_threshold_split=cfg.oracle_threshold_split,
         )
 
         model.load_state_dict(best_state)
@@ -1166,9 +1191,42 @@ def run_kfold(data_dict, cfg):
             threshold=best_threshold,
         )
 
+        snapshot_ensemble = None
+        if int(getattr(cfg, "snapshot_ensemble_size", 1)) > 1:
+            selected_epochs = select_topk_epoch_records(
+                history.get("epochs", []),
+                cfg.snapshot_selection_split,
+                topk=cfg.snapshot_ensemble_size,
+                min_epoch=cfg.snapshot_min_epoch,
+            )
+            checkpoint_map = {int(checkpoint["epoch"]): checkpoint for checkpoint in checkpoint_history}
+            checkpoint_records = [checkpoint_map[epoch] for epoch in selected_epochs if epoch in checkpoint_map]
+            if checkpoint_records:
+                threshold_loader = val_loader
+                if normalize_selection_split_name(cfg.snapshot_threshold_split) == "oracle":
+                    threshold_loader = test_loader
+                snapshot_ensemble = evaluate_checkpoint_ensemble(
+                    model,
+                    checkpoint_records,
+                    test_loader,
+                    device,
+                    threshold_split_loader=threshold_loader,
+                    threshold_strategy=getattr(cfg, "threshold_strategy", "max_bac"),
+                    threshold_plateau_tolerance=getattr(cfg, "threshold_plateau_tolerance", 0.0),
+                    threshold_fixed_value=getattr(cfg, "threshold_fixed_value", 0.5),
+                )
+                snapshot_ensemble["selection_split"] = str(cfg.snapshot_selection_split)
+                snapshot_ensemble["threshold_split"] = str(cfg.snapshot_threshold_split)
+                snapshot_ensemble["n_checkpoints"] = int(len(checkpoint_records))
+                model.load_state_dict(best_state)
+
         print("    Segment results:")
         print_metrics(seg_metrics, f"Fold{fold_idx + 1} Segment ")
         print_metrics(subj_metrics, f"Fold{fold_idx + 1} Subject ")
+        if snapshot_ensemble is not None:
+            print("    Snapshot-ensemble subject results:")
+            print_metrics(snapshot_ensemble["segment"], f"Fold{fold_idx + 1} Snapshot Segment ")
+            print_metrics(snapshot_ensemble["subject"], f"Fold{fold_idx + 1} Snapshot Subject ")
 
         all_fold_seg_metrics.append(seg_metrics)
         all_fold_subj_metrics.append(subj_metrics)
@@ -1181,16 +1239,23 @@ def run_kfold(data_dict, cfg):
                 "train_segments": int(len(train_indices)),
                 "val_segments": int(len(val_indices)),
                 "test_segments": int(len(test_indices)),
+                "train_subject_class_counts": train_counts,
+                "val_subject_class_counts": val_counts,
+                "test_subject_class_counts": test_counts,
                 "segment_metrics": seg_metrics,
                 "subject_metrics": subj_metrics,
                 "best_threshold": float(best_threshold),
                 "best_val_subject_bac": history.get("best_val_subject_bac"),
+                "best_selection_subject_bac": history.get("best_selection_subject_bac"),
                 "best_epoch": history.get("best_epoch"),
                 "best_use_prior": bool(best_use_prior),
                 "best_prior_scale": float(best_prior_scale),
                 "history": history,
                 "band_weights": model.band_fusion.get_weights().tolist(),
                 "gamma_by_layer": [layer.get_gamma().tolist() for layer in model.transformer_layers],
+                "snapshot_ensemble": snapshot_ensemble,
+                "oracle_checkpoint_split": cfg.oracle_checkpoint_split,
+                "oracle_threshold_split": cfg.oracle_threshold_split,
             }
         )
 
@@ -1202,6 +1267,8 @@ def run_kfold(data_dict, cfg):
         "subject_summary": subj_summary,
         "fold_results": fold_results,
         "evaluation_protocol": f"subject-level {cfg.n_folds}-fold CV",
+        "oracle_checkpoint_split": cfg.oracle_checkpoint_split,
+        "oracle_threshold_split": cfg.oracle_threshold_split,
     }
 
 
